@@ -1,5 +1,5 @@
 /* ROTINI service worker
-   Version: rotini-v4 (2026-12-04) - offline hardening + safe cache lifecycle + self-heal
+   Version: rotini-v5 (2026-12-05) - offline hardening + safe cache lifecycle + self-heal
 
    Rules this file must keep:
    1) Cache names carry the "rotini-" prefix. This worker only reads, writes or deletes
@@ -13,7 +13,7 @@
       It is removed only after this version is proven complete and has served the app.
 */
 const PREFIX = 'rotini-';
-const VERSION = 'rotini-v4';
+const VERSION = 'rotini-v5';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -64,11 +64,11 @@ async function fetchAndStore(cache, href) {
   if (!cache) return false;
   try {
     const res = await fetch(freshInput(href));
-    if (res && res.ok) { await putSafe(cache, href, res); return true; }
+    if (res && res.ok) return await putSafe(cache, href, res);
   } catch (_) {}
   try {
     const res = await fetch(href);
-    if (res && res.ok) { await putSafe(cache, href, res); return true; }
+    if (res && res.ok) return await putSafe(cache, href, res);
   } catch (_) {}
   return false;
 }
