@@ -1,5 +1,5 @@
 /* ROTINI service worker
-   Version: rotini-v5 (2026-12-05) - offline hardening + safe cache lifecycle + self-heal
+   Version: rotini-v6 (2026-12-05) - offline hardening + safe cache lifecycle + self-heal
 
    Rules this file must keep:
    1) Cache names carry the "rotini-" prefix. This worker only reads, writes or deletes
@@ -13,7 +13,7 @@
       It is removed only after this version is proven complete and has served the app.
 */
 const PREFIX = 'rotini-';
-const VERSION = 'rotini-v5';
+const VERSION = 'rotini-v6';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -107,8 +107,12 @@ let cleanupDone = false;
 
 // Remove older "rotini-*" caches, but only once this version is complete and has
 // already served the app. Nothing outside the "rotini-" prefix is ever touched.
-async function cleanupOldCaches() {
+// servedFromCurrent must be true: the page has to have come out of THIS version's
+// cache. A Response existing is not proof on its own, because an older cache of
+// this app can serve the shell during the overlap window.
+async function cleanupOldCaches(servedFromCurrent) {
   if (cleanupDone) return false;
+  if (servedFromCurrent !== true) return false;
   try {
     const cache = await openCache(VERSION);
     if (!(await isComplete(cache))) return false;
@@ -148,22 +152,26 @@ async function healIfNeeded() {
   }
 }
 
+// Answers where a shell response came from, so the caller never has to guess:
+//   { res, source: 'current' }  -> served by this version's own cache
+//   { res, source: '<name>' }   -> served by an older cache of this app
+//   { res: null, source: null } -> nothing cached
 async function matchShell(cache, req) {
   const order = [req && req.url, ROOT_HREF, INDEX_HREF];
   for (const href of order) {
     const hit = await matchUrl(cache, href);
-    if (hit) return hit;
+    if (hit) return { res: hit, source: 'current' };
   }
-  // Still inside the overlap window: the previous rotini cache can serve the shell.
+  // Still inside the overlap window: an older cache of this app can serve the shell.
   try {
     const keys = (await caches.keys()).filter((k) => k.indexOf(PREFIX) === 0 && k !== VERSION);
     for (const k of keys) {
       const c = await caches.open(k);
       const hit = (await matchUrl(c, ROOT_HREF)) || (await matchUrl(c, INDEX_HREF));
-      if (hit) return hit;
+      if (hit) return { res: hit, source: k };
     }
   } catch (_) {}
-  return null;
+  return { res: null, source: null };
 }
 
 function offlinePage() {
@@ -240,13 +248,18 @@ self.addEventListener('fetch', (e) => {
 async function handleDocument(req) {
   try {
     const cache = await openCache(VERSION);
-    const hit = await matchShell(cache, req);
-    if (hit) {
-      // Served from this cache: if it is incomplete, top it up in the background.
-      if (!(await isComplete(cache))) healIfNeeded();
-      // Served from the new cache: it is proven usable, so the old one can go.
-      cleanupOldCaches();
-      return hit;
+    const found = await matchShell(cache, req);
+    if (found.res) {
+      if (found.source === 'current') {
+        // Served out of this version's own cache: that is the proof cleanup needs.
+        if (!(await isComplete(cache))) healIfNeeded();
+        cleanupOldCaches(true);
+      } else {
+        // Served by an older cache of this app. Keep it as the safety net and only
+        // top up this version's cache in the background; nothing gets deleted.
+        healIfNeeded();
+      }
+      return found.res;
     }
 
     const res = await fetchWithTimeout(freshInput(req.url), 8000);
