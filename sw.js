@@ -1,5 +1,5 @@
 /* ROTINI service worker
-   Version: rotini-v7 (2026-12-05) - offline hardening + safe cache lifecycle + self-heal
+   Version: rotini-v8 (2026-12-05) - offline hardening + safe cache lifecycle + self-heal
 
    Rules this file must keep:
    1) Cache names carry the "rotini-" prefix. This worker only reads, writes or deletes
@@ -10,10 +10,12 @@
    4) Core files must all cache, otherwise the new version is not adopted. Optional files
       are best effort and never sink the install.
    5) The previous cache is NOT deleted by the activation that installs this version.
-      It is removed only after this version is proven complete and has served the app.
+      It is removed only after this version is proven complete AND a page was served by
+      this version's own cache. The source travels with the response, so a cache that
+      fills up meanwhile can never make an old-cache page look like a current one.
 */
 const PREFIX = 'rotini-';
-const VERSION = 'rotini-v7';
+const VERSION = 'rotini-v8';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
@@ -152,11 +154,14 @@ async function healIfNeeded() {
   }
 }
 
+// Returns the response together with the cache it actually came from:
+// { res, source } where source is the cache name that produced this exact response.
+// The caller must use that pair; it must never search the caches again to guess.
 async function matchShell(cache, req) {
   const order = [req && req.url, ROOT_HREF, INDEX_HREF];
   for (const href of order) {
     const hit = await matchUrl(cache, href);
-    if (hit) return hit;
+    if (hit) return { res: hit, source: VERSION };
   }
   // Still inside the overlap window: the previous rotini cache can serve the shell.
   try {
@@ -164,7 +169,7 @@ async function matchShell(cache, req) {
     for (const k of keys) {
       const c = await caches.open(k);
       const hit = (await matchUrl(c, ROOT_HREF)) || (await matchUrl(c, INDEX_HREF));
-      if (hit) return hit;
+      if (hit) return { res: hit, source: k };
     }
   } catch (_) {}
   return null;
@@ -244,20 +249,16 @@ self.addEventListener('fetch', (e) => {
 async function handleDocument(req) {
   try {
     const cache = await openCache(VERSION);
-    const hit = await matchShell(cache, req);
-    if (hit) {
-      // Where did this response actually come from? matchShell tries this cache
-      // first, so an entry for any of these keys proves the page came from it.
-      // Decided before the heal below starts, so a heal that finishes first can
-      // never make an old-cache response look like a current-cache one.
-      const servedFromCurrent = !!(await matchUrl(cache, req.url)) ||
-        !!(await matchUrl(cache, ROOT_HREF)) ||
-        !!(await matchUrl(cache, INDEX_HREF));
-      // Served from this cache: if it is incomplete, top it up in the background.
+    const shell = await matchShell(cache, req);
+    if (shell && shell.res) {
+      // The source is bound to this very response: no second lookup, so a heal that
+      // fills this cache at the same moment cannot change where the page came from.
+      const servedFromCurrent = shell.source === VERSION;
+      // If this cache is still incomplete, top it up in the background.
       if (!(await isComplete(cache))) healIfNeeded();
       // Only a response served by this version's own cache may retire the old one.
       cleanupOldCaches(servedFromCurrent);
-      return hit;
+      return shell.res;
     }
 
     const res = await fetchWithTimeout(freshInput(req.url), 8000);
